@@ -316,7 +316,20 @@ class Channel internal constructor(
         }
     }
 
-    private var state = State.CLOSED
+    /**
+     * Current channel state (read-only for consumers)
+     */
+    var state = State.CLOSED
+        internal set
+
+    /**
+     * Optional callback invoked on every state transition.
+     *
+     * Fires inside the socket's synchronized block, so avoid
+     * long-running work in this callback.
+     */
+    var onStateChange: ((State) -> Unit)? = null
+
     private var bindings =
                 listOf<Triple<String, Ref, (Message?, Ref?, Ref?) -> Unit>>()
     private var bindingRef: Ref = 0
@@ -351,6 +364,7 @@ class Channel internal constructor(
         joinPush.receive("ok") {
             synchronized(socket) {
                 state = State.JOINED
+                onStateChange?.invoke(state)
                 rejoinTimer.reset()
                 pushBuffer.forEach { evt ->
                     evt.send()
@@ -361,6 +375,7 @@ class Channel internal constructor(
         joinPush.receive("error") {
             synchronized(socket) {
                 state = State.ERRORED
+                onStateChange?.invoke(state)
                 if (socket.isConnected()) {
                     rejoinTimer.scheduleTimeout()
                 }
@@ -372,6 +387,7 @@ class Channel internal constructor(
                 rejoinTimer.reset()
                 socket.log("CHANNEL", "Closed", this)
                 state = State.CLOSED
+                onStateChange?.invoke(state)
                 socket.remove(this)
             }
         }
@@ -383,6 +399,7 @@ class Channel internal constructor(
                     joinPush.reset()
                 }
                 state = State.ERRORED
+                onStateChange?.invoke(state)
                 if (socket.isConnected()) {
                     rejoinTimer.scheduleTimeout()
                 }
@@ -395,6 +412,7 @@ class Channel internal constructor(
                 val leavePush = Push(this, Event.LEAVE.event, JSONObject(), timeout)
                 leavePush.send()
                 state = State.ERRORED
+                onStateChange?.invoke(state)
                 joinPush.reset()
                 if (socket.isConnected()) {
                     rejoinTimer.scheduleTimeout()
@@ -558,7 +576,10 @@ class Channel internal constructor(
         off(listOf(ref))
     }
 
-    internal fun canPush(): Boolean {
+    /**
+     * Returns true if the channel can accept pushes (socket connected and joined)
+     */
+    fun canPush(): Boolean {
         return socket.isConnected() && isJoined()
     }
 
@@ -603,6 +624,7 @@ class Channel internal constructor(
             joinPush.cancelTimeout()
 
             state = State.LEAVING
+            onStateChange?.invoke(state)
 
             val onClose: (JSONObject) -> Unit = { _ ->
                 socket.log("CHANNEL", "Leaving", this)
@@ -646,6 +668,7 @@ class Channel internal constructor(
 
     internal fun sendJoin(timeout: Int) {
         state = State.JOINING
+        onStateChange?.invoke(state)
         joinPush.resend(timeout)
     }
 
@@ -681,23 +704,49 @@ class Channel internal constructor(
         return "chan_reply_" + ref.toString()
     }
 
-    internal fun isClosed() : Boolean {
+    /**
+     * Returns true if the channel is in CLOSED state
+     */
+    fun isClosed() : Boolean {
         return state == State.CLOSED
     }
 
-    internal fun isErrored() : Boolean {
+    /**
+     * Returns true if the channel is in ERRORED state
+     */
+    fun isErrored() : Boolean {
         return state == State.ERRORED
     }
 
-    internal fun isJoined() : Boolean {
+    /**
+     * Returns true if the channel is in JOINED state
+     */
+    fun isJoined() : Boolean {
         return state == State.JOINED
     }
 
-    internal fun isJoining() : Boolean {
+    /**
+     * Returns true if the channel is in JOINING state
+     */
+    fun isJoining() : Boolean {
         return state == State.JOINING
     }
 
-    internal fun isLeaving() : Boolean {
+    /**
+     * Returns true if the channel is in LEAVING state
+     */
+    fun isLeaving() : Boolean {
         return state == State.LEAVING
+    }
+
+    /**
+     * Returns true if the channel is stale and should be discarded.
+     *
+     * A stale channel is one that is CLOSED, ERRORED, or LEAVING.
+     * Consumers should create a new channel instance instead of
+     * reusing a stale one.
+     */
+    fun isStale() : Boolean {
+        return state == State.CLOSED || state == State.ERRORED || state == State.LEAVING
     }
 }
