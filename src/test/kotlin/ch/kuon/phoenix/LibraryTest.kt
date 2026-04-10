@@ -4,6 +4,7 @@ import kotlin.test.*
 import com.github.openjson.JSONObject
 import com.github.openjson.JSONArray
 import net.jodah.concurrentunit.Waiter
+import java.util.concurrent.CopyOnWriteArrayList
 
 val url = "ws://localhost:4444/socket"
 
@@ -299,6 +300,146 @@ class LibraryTest {
         sd2.disconnect()
         sd1.disconnect()
         Thread.sleep(500)
+    }
+
+    @Test fun testChannelStateAfterJoin() {
+        val waiter = Waiter()
+        val sd = Socket(url)
+        sd.connect()
+
+        val chan = sd.channel(
+            "mock:lobby",
+            JSONObject(hashMapOf("auth" to "secret"))
+        )
+
+        chan
+        .join()
+        .receive("ok") { _ ->
+            waiter.assertEquals(Channel.State.JOINED, chan.state)
+            waiter.assertTrue(chan.isJoined())
+            waiter.assertFalse(chan.isStale())
+            waiter.assertTrue(chan.canPush())
+            waiter.assertFalse(chan.isClosed())
+            waiter.assertFalse(chan.isErrored())
+            waiter.resume()
+        }
+        .receive("error") { _ ->
+            waiter.fail("Should not fail join with auth")
+        }
+        waiter.await(10000)
+        sd.disconnect()
+    }
+
+    @Test fun testChannelStateAfterJoinError() {
+        val waiter = Waiter()
+        val sd = Socket(url)
+        sd.connect()
+
+        val chan = sd.channel("mock:lobby")
+
+        chan
+        .join()
+        .receive("ok") { _ ->
+            waiter.fail("Should fail join without auth")
+        }
+        .receive("error") { _ ->
+            waiter.assertEquals(Channel.State.ERRORED, chan.state)
+            waiter.assertTrue(chan.isErrored())
+            waiter.assertTrue(chan.isStale())
+            waiter.assertFalse(chan.canPush())
+            waiter.assertFalse(chan.isJoined())
+            waiter.resume()
+        }
+        waiter.await(10000)
+        sd.disconnect()
+    }
+
+    @Test fun testChannelStateAfterLeave() {
+        val waiter = Waiter()
+        val sd = Socket(url)
+        sd.connect()
+
+        val chan = sd.channel(
+            "mock:lobby",
+            JSONObject(hashMapOf("auth" to "secret"))
+        )
+
+        chan
+        .join()
+        .receive("ok") { _ ->
+            waiter.resume()
+        }
+        waiter.await(10000)
+
+        chan.leave()
+        .receive("ok") { _ ->
+            waiter.assertTrue(chan.isClosed())
+            waiter.assertTrue(chan.isStale())
+            waiter.assertFalse(chan.canPush())
+            waiter.resume()
+        }
+        waiter.await(10000)
+        sd.disconnect()
+    }
+
+    @Test fun testChannelStateInitial() {
+        val sd = Socket(url)
+        sd.connect()
+
+        val chan = sd.channel("mock:lobby")
+
+        assertEquals(Channel.State.CLOSED, chan.state)
+        assertTrue(chan.isClosed())
+        assertTrue(chan.isStale())
+        assertFalse(chan.canPush())
+
+        sd.disconnect()
+    }
+
+    @Test fun testOnStateChangeCallback() {
+        val waiter = Waiter()
+        val sd = Socket(url)
+        sd.connect()
+
+        val chan = sd.channel(
+            "mock:lobby",
+            JSONObject(hashMapOf("auth" to "secret"))
+        )
+
+        val states = CopyOnWriteArrayList<Channel.State>()
+        chan.onStateChange = { newState ->
+            states.add(newState)
+        }
+
+        chan
+        .join()
+        .receive("ok") { _ ->
+            waiter.resume()
+        }
+        waiter.await(10000)
+
+        chan.leave()
+        .receive("ok") { _ ->
+            waiter.resume()
+        }
+        waiter.await(10000)
+
+        Thread.sleep(500)
+
+        assertTrue(states.contains(Channel.State.JOINING), "Should contain JOINING")
+        assertTrue(states.contains(Channel.State.JOINED), "Should contain JOINED")
+        assertTrue(states.contains(Channel.State.LEAVING), "Should contain LEAVING")
+        assertTrue(states.contains(Channel.State.CLOSED), "Should contain CLOSED")
+
+        val joiningIdx = states.indexOf(Channel.State.JOINING)
+        val joinedIdx = states.indexOf(Channel.State.JOINED)
+        val leavingIdx = states.indexOf(Channel.State.LEAVING)
+        val closedIdx = states.indexOf(Channel.State.CLOSED)
+        assertTrue(joiningIdx < joinedIdx, "JOINING before JOINED")
+        assertTrue(joinedIdx < leavingIdx, "JOINED before LEAVING")
+        assertTrue(leavingIdx < closedIdx, "LEAVING before CLOSED")
+
+        sd.disconnect()
     }
 
     @Test fun testTimer() {
